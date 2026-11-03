@@ -32,6 +32,11 @@ MAX_PLAUSIBLE_SPEED_MIL_KT = 1500
 # ground speed by more than this in that time, so a bigger jump means one of the
 # two samples is a decode glitch. Such a sample is dropped rather than recorded.
 MAX_GS_JUMP_KT = 150
+# "Today vs. average" trend indicator (see get_today_trend): how many of the
+# most recent full days feed the average, and the minimum a metric needs before
+# a comparison is shown at all (fewer days = too noisy to mean anything).
+TREND_BASELINE_DAYS = 30
+TREND_MIN_DAYS = 5
 RANGE_BUCKET_DEG = 5
 RANGE_BUCKETS = 360 // RANGE_BUCKET_DEG
 RANGE_DIST_BIN_KM = 5
@@ -1002,6 +1007,57 @@ def poll_loop():
         time.sleep(POLL_INTERVAL)
 
 
+# Cached per minute: the frontend polls the summary every couple of seconds, but
+# the baseline only changes as the clock moves, so there's no point re-running
+# ~30 queries on every poll.
+_trend_cache = {'key': None, 'value': None}
+
+
+def get_today_trend(conn):
+    """Average of the previous TREND_BASELINE_DAYS full days, counted only up to
+    the current time of day - so "today so far" is compared with "an average day
+    by the same time", not with a full day (which would read as "fewer" all
+    morning). Returns {metric: {'avg', 'days'}} plus 'asOf' (HH:MM); a metric is
+    None when fewer than TREND_MIN_DAYS usable days exist.
+
+    is_einsatz was added later than the other columns and old rows were never
+    backfilled (they read 0), so its baseline only uses days from the first one
+    that has an Einsatz aircraft - otherwise the average would be dragged down."""
+    now = datetime.now()
+    key = (now.strftime('%Y-%m-%d'), now.strftime('%H:%M'))
+    if _trend_cache['key'] == key:
+        return _trend_cache['value']
+
+    first_einsatz = conn.execute('SELECT MIN(seen_date) FROM sightings WHERE is_einsatz=1').fetchone()[0]
+    samples = {'uniqueCount': [], 'militaryCount': [], 'einsatzCount': []}
+    for i in range(1, TREND_BASELINE_DAYS + 1):
+        day = (now - timedelta(days=i)).date()
+        day_str = day.strftime('%Y-%m-%d')
+        cutoff = int(datetime.combine(day, now.time()).timestamp())
+        total, partial, mil, einsatz = conn.execute(
+            'SELECT (SELECT COUNT(*) FROM sightings WHERE seen_date=?), COUNT(*), '
+            'COALESCE(SUM(is_military), 0), COALESCE(SUM(is_einsatz), 0) '
+            'FROM sightings WHERE seen_date=? AND first_seen_ts<=?',
+            (day_str, day_str, cutoff)
+        ).fetchone()
+        if total == 0:
+            continue  # service wasn't running that day
+        samples['uniqueCount'].append(partial)
+        samples['militaryCount'].append(mil)
+        if first_einsatz is not None and day_str >= first_einsatz:
+            samples['einsatzCount'].append(einsatz)
+
+    trend = {'asOf': now.strftime('%H:%M'), 'window': TREND_BASELINE_DAYS}
+    for metric, values in samples.items():
+        trend[metric] = (
+            {'avg': round(sum(values) / len(values), 1), 'days': len(values)}
+            if len(values) >= TREND_MIN_DAYS else None
+        )
+    _trend_cache['key'] = key
+    _trend_cache['value'] = trend
+    return trend
+
+
 def get_summary(range_):
     conn = get_db()
     if range_ == 'today':
@@ -1098,9 +1154,11 @@ def get_summary(range_):
                 range_outline[str(bucket)] = (dist_bin + 0.5) * RANGE_DIST_BIN_KM
                 break
 
+    trend = get_today_trend(conn) if range_ == 'today' else None
     conn.close()
     return {
         'uniqueCount': unique_count,
+        'trend': trend,
         'topTypes': [[t, c] for t, c in top_types],
         'topCallsigns': [[cs, c] for cs, c in top_calls],
         'topAirlineCodes': [[code, c] for code, c in top_airlines],
