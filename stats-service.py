@@ -62,7 +62,7 @@ BUSINESS_TYPES = ['LJ', 'C25', 'C56', 'C68', 'C700', 'C750', 'GLF', 'GL5', 'GLEX
 # RESQ63), not "RESCUE" - and Northern Helicopter (offshore SAR) is NHC:
 # https://knowledgebase.vatsim-germany.org/books/heli-ops/page/luftrettung
 EINSATZ_CALLSIGN_PREFIXES = [
-    'CHX', 'CHRISTOPH', 'RESQ', 'RESCUE', 'NHC', 'REGA', 'POLIZEI', 'POLICE', 'BPO',
+    'CHX', 'CHRISTOPH', 'RESQ', 'RESCUE', 'NHC', 'REGA', 'POLIZEI', 'POLICE', 'POLI', 'POL1', 'POL2', 'BPO',
     'PBW', 'EDL', 'PBB', 'LIB', 'IBIS', 'PMV', 'PPH', 'HUMMEL', 'SRP', 'PHS', 'PIK', 'HBT',
 ]
 
