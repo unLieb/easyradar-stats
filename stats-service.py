@@ -27,6 +27,13 @@ MIN_OVERFLIGHT_ALT_FT = 100
 # keep, and how long to wait before retrying after a failure (full disk etc.).
 BACKUP_KEEP = max(1, int(os.environ.get('BACKUP_KEEP', '14')))
 BACKUP_RETRY_SECONDS = 3600
+# Optional "restart receiver" button. Only meant for installs with the login
+# proxy in front (see the easyradar README): the service never talks to Docker,
+# it just drops this file, and a small unit on the host restarts ultrafeeder.
+RESTART_TRIGGER = os.environ.get('RECEIVER_RESTART_TRIGGER', '')
+RESTART_COOLDOWN = 60
+_restart_lock = threading.Lock()
+_last_restart = 0.0
 # Ground-speed plausibility limits. A value above these is a corrupted airborne
 # velocity decode, not a genuine speed, and would otherwise get recorded as a
 # "record" and skew the stats permanently.
@@ -1345,13 +1352,37 @@ def get_achievements():
     }
 
 
+def request_receiver_restart(headers, now=None):
+    """Returns the HTTP status for a restart request and writes the trigger
+    file if it is accepted. X-Forwarded-User is set by the login proxy; the
+    custom header cannot be sent cross-site without a CORS preflight, which
+    this server never answers."""
+    global _last_restart
+    if not RESTART_TRIGGER:
+        return 404
+    user = headers.get('X-Forwarded-User')
+    if not user or headers.get('X-Requested-With') != 'easyradar':
+        return 403
+    now = time.monotonic() if now is None else now
+    with _restart_lock:
+        if _last_restart and now - _last_restart < RESTART_COOLDOWN:
+            return 429
+        os.makedirs(os.path.dirname(RESTART_TRIGGER), exist_ok=True)
+        with open(RESTART_TRIGGER, 'w', encoding='utf-8') as f:
+            f.write(datetime.now().isoformat(timespec='seconds') + '\n')
+        _last_restart = now
+    name = headers.get('X-Forwarded-Preferred-Username') or user
+    print('receiver restart requested by', name, flush=True)
+    return 202
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _send_json(self, obj):
+    def _send_json(self, obj, status=200):
         body = json.dumps(obj).encode('utf-8')
-        self.send_response(200)
+        self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Content-Length', str(len(body)))
@@ -1380,9 +1411,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
         elif parsed.path == '/api/station':
             self._send_json({'name': STATION_NAME})
+        elif parsed.path == '/api/restart-receiver':
+            enabled = bool(RESTART_TRIGGER and self.headers.get('X-Forwarded-User'))
+            self._send_json({'enabled': enabled})
         else:
             self.send_response(404)
             self.end_headers()
+
+    def do_POST(self):
+        if urlparse(self.path).path != '/api/restart-receiver':
+            self.send_response(404)
+            self.end_headers()
+            return
+        try:
+            status = request_receiver_restart(self.headers)
+        except OSError as e:
+            print('receiver restart error:', e, flush=True)
+            status = 500
+        self._send_json({'ok': status == 202}, status)
 
 
 def main():

@@ -36,6 +36,34 @@ class TempDbTest(unittest.TestCase):
         conn.close()
 
 
+class ReceiverRestart(unittest.TestCase):
+    HEADERS = {'X-Forwarded-User': 'abc', 'X-Requested-With': 'easyradar'}
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.trigger = os.path.join(self.dir, 'restart', 'request')
+        patcher = mock.patch.object(stats, 'RESTART_TRIGGER', self.trigger)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        stats._last_restart = 0.0
+
+    def test_disabled_without_trigger_path(self):
+        with mock.patch.object(stats, 'RESTART_TRIGGER', ''):
+            self.assertEqual(stats.request_receiver_restart(self.HEADERS), 404)
+
+    def test_needs_login_and_custom_header(self):
+        for headers in ({}, {'X-Requested-With': 'easyradar'}, {'X-Forwarded-User': 'abc'}):
+            self.assertEqual(stats.request_receiver_restart(headers), 403)
+        self.assertFalse(os.path.exists(self.trigger))
+
+    def test_writes_trigger_once_per_cooldown(self):
+        self.assertEqual(stats.request_receiver_restart(self.HEADERS, now=1000), 202)
+        self.assertTrue(os.path.exists(self.trigger))
+        self.assertEqual(stats.request_receiver_restart(self.HEADERS, now=1030), 429)
+        self.assertEqual(stats.request_receiver_restart(self.HEADERS, now=1061), 202)
+
+
 class Classification(unittest.TestCase):
     def test_einsatz(self):
         for callsign in ('POLI03', 'POL1', 'POL2', 'POLICE4', 'CHX31', ' resq63 '):
