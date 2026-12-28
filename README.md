@@ -17,3 +17,15 @@ Published as `ghcr.io/unlieb/easyradar-stats:latest` (`linux/amd64` + `linux/arm
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+## Backups
+
+Once a day the service writes a consistent, compressed copy of the database to `data/backups/stats-YYYY-MM-DD.db.gz` and keeps the newest 14 (`BACKUP_KEEP`). `data/backups/latest.db.gz` always points at today's file.
+
+These copies sit on the same disk as the database: they help against a damaged or wrongly edited database, not against a dead SD card. Copy `latest.db.gz` to another machine for that.
+
+To restore: stop the container, `gunzip -c data/backups/stats-YYYY-MM-DD.db.gz > data/stats.db`, delete `data/stats.db-wal` and `data/stats.db-shm` if present, start it again.
+
+## Tests
+
+`python3 -m unittest discover tests` (standard library only; also runs before every image is published).

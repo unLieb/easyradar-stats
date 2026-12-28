@@ -1,6 +1,9 @@
+import glob
+import gzip
 import json
 import math
 import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -20,6 +23,10 @@ POLL_URL = 'http://ultrafeeder/data/aircraft.json'
 STATS_URL = 'http://ultrafeeder/data/stats.json'
 POLL_INTERVAL = 5
 MIN_OVERFLIGHT_ALT_FT = 100
+# Daily database backup into backups/ next to the database: how many days to
+# keep, and how long to wait before retrying after a failure (full disk etc.).
+BACKUP_KEEP = max(1, int(os.environ.get('BACKUP_KEEP', '14')))
+BACKUP_RETRY_SECONDS = 3600
 # Ground-speed plausibility limits. A value above these is a corrupted airborne
 # velocity decode, not a genuine speed, and would otherwise get recorded as a
 # "record" and skew the stats permanently.
@@ -938,6 +945,8 @@ def poll_once():
                 (new_alt, new_dist, new_speed, new_min_alt, new_mil, new_einsatz, type_, callsign, hex_, today)
             )
 
+    _last_gs = gs_now  # the next poll's plausibility check compares against these
+
     today_count = conn.execute(
         'SELECT COUNT(DISTINCT hex) FROM sightings WHERE seen_date=?', (today,)
     ).fetchone()[0]
@@ -994,7 +1003,56 @@ def poll_stats_once():
     conn.close()
 
 
+_last_backup_failure = 0.0
+
+
+def backup_db_if_due(now=None):
+    """Write backups/stats-YYYY-MM-DD.db.gz once per day (sqlite's online backup
+    API, so it is consistent while the poll loop keeps writing), keep the newest
+    BACKUP_KEEP and point backups/latest.db.gz at today's file. Returns the new
+    path, or None if today's backup already exists.
+
+    This only protects against a damaged or wrongly edited database - it sits on
+    the same disk, so copy latest.db.gz to another machine as well."""
+    now = now or datetime.now()
+    backup_dir = os.path.join(os.path.dirname(DB_PATH), 'backups')
+    target = os.path.join(backup_dir, f'stats-{now:%Y-%m-%d}.db.gz')
+    if os.path.exists(target):
+        return None
+    os.makedirs(backup_dir, exist_ok=True)
+    plain = os.path.join(backup_dir, '.snapshot.db')
+    packed = plain + '.gz'
+    try:
+        src = sqlite3.connect(DB_PATH, timeout=30)
+        dst = sqlite3.connect(plain)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        with open(plain, 'rb') as f, gzip.open(packed, 'wb') as g:
+            shutil.copyfileobj(f, g)
+        os.replace(packed, target)
+    finally:
+        for leftover in (plain, packed):
+            if os.path.exists(leftover):
+                os.remove(leftover)
+
+    latest = os.path.join(backup_dir, 'latest.db.gz')
+    link = latest + '.new'
+    if os.path.lexists(link):
+        os.remove(link)
+    os.symlink(os.path.basename(target), link)
+    os.replace(link, latest)
+
+    dated = sorted(glob.glob(os.path.join(backup_dir, 'stats-????-??-??.db.gz')))
+    for old in dated[:-BACKUP_KEEP]:
+        os.remove(old)
+    return target
+
+
 def poll_loop():
+    global _last_backup_failure
     while True:
         try:
             poll_once()
@@ -1004,6 +1062,14 @@ def poll_loop():
             poll_stats_once()
         except Exception as e:
             print('stats poll error:', e, flush=True)
+        if time.time() - _last_backup_failure >= BACKUP_RETRY_SECONDS:
+            try:
+                path = backup_db_if_due()
+                if path:
+                    print('database backup written:', path, flush=True)
+            except Exception as e:
+                _last_backup_failure = time.time()
+                print('backup error:', e, flush=True)
         time.sleep(POLL_INTERVAL)
 
 
